@@ -496,16 +496,8 @@ public class Helper {
         long seconds = millis / 1000;
         long minutes = seconds / 60;
         long hours = minutes / 60;
-        long days = hours / 24;
-        long weeks = days / 7;
-        long months = days / 30;
-        long years = days / 365;
 
         var time = "";
-        if (years > 0) time += years + "y ";
-        if (months > 0) time += months + "m ";
-        if (weeks > 0) time += weeks + "w ";
-        if (days > 0) time += days + "d ";
         if (hours > 0) time += hours + "h ";
         if (minutes > 0) time += minutes + "m ";
         if (seconds > 0) time += seconds + "s ";

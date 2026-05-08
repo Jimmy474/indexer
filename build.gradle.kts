@@ -16,9 +16,6 @@ version = "1.0-SNAPSHOT"
 repositories {
     mavenCentral()
     maven("https://maven.fabricmc.net/")
-    maven {
-        url = uri("${projectDir}/libs")
-    }
 }
 
 dependencies {
@@ -26,7 +23,6 @@ dependencies {
     implementation("tools.jackson.core:jackson-databind:3.1.3")
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.21.3")
     implementation("net.fabricmc.fabric-api:fabric-api:0.146.1+26.1.2")
-    implementation("com.mojang:minecraft:26.1.2")
     implementation("org.vineflower:vineflower:1.12.0")
 }
 
