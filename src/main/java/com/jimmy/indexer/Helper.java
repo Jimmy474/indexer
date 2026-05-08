@@ -30,6 +30,7 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -122,116 +123,105 @@ public class Helper {
         Instant started = Instant.now();
         Path rootFolder = config.source() != null ? config.source().toAbsolutePath().normalize() : config.preparedDependency().toAbsolutePath().normalize();
         Path outputRoot = config.output().toAbsolutePath().normalize();
-
         List<Path> sourceRoots = findSourceRoots(rootFolder);
         List<Path> resourceRoots = findResourceRoots(rootFolder);
 
-        List<Path> sourceFiles = sourceRoots.stream().flatMap(root -> {
-            try (Stream<Path> walk = Files.walk(root)) {
-                return walk.filter(p -> p.toString().endsWith(".java")).toList().stream();
+        recreateDirectory(outputRoot);
+
+        List<Path> sourceFiles;
+        try (Stream<Path> stream = sourceRoots.stream().flatMap(root -> {
+            try {
+                return Files.walk(root);
             } catch (IOException e) {
                 return Stream.empty();
             }
-        }).distinct().sorted().toList();
+        })) {
+            sourceFiles = stream.filter(p -> p.toString().endsWith(".java")).distinct().sorted().toList();
+        }
 
-        List<Path> resourceFiles = resourceRoots.stream().flatMap(root -> {
-            try (Stream<Path> walk = Files.walk(root)) {
-                return walk.filter(p -> !Files.isDirectory(p)).toList().stream();
+        List<Path> resourceFiles;
+        try (Stream<Path> stream = resourceRoots.stream().flatMap(root -> {
+            try {
+                return Files.walk(root);
             } catch (IOException e) {
                 return Stream.empty();
             }
-        }).distinct().sorted().toList();
+        })) {
+            resourceFiles = stream.filter(p -> !Files.isDirectory(p)).distinct().sorted().toList();
+        }
 
-        int threads = Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+        int threads = Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, 5);
+        String mode = config.source() != null ? "source" : "dependency";
 
         System.out.println("Found " + sourceRoots.size() + " source roots");
         System.out.println("Found " + sourceFiles.size() + " Java files");
         System.out.println("Found " + resourceRoots.size() + " resource roots");
         System.out.println("Found " + resourceFiles.size() + " resource files");
-        String mode = config.source() != null ? "source" : "dependency";
         System.out.println("Input mode: " + mode + (config.dependency() != null ? " (" + config.dependency() + ")" : ""));
         System.out.println("Using " + threads + " worker threads");
 
-        recreateDirectory(outputRoot);
+        CombinedTypeSolver sharedTypeSolver = new CombinedTypeSolver();
+        sharedTypeSolver.add(new ReflectionTypeSolver());
 
-        ThreadLocal<JavaParser> parserFactory = ThreadLocal.withInitial(() -> {
-            CombinedTypeSolver typeSolver = new CombinedTypeSolver();
-            typeSolver.add(new ReflectionTypeSolver());
-            for (Path root : sourceRoots) {
-                typeSolver.add(new JavaParserTypeSolver(root));
-            }
-            return new JavaParser(new ParserConfiguration().setSymbolResolver(new JavaSymbolSolver(typeSolver)));
-        });
+        for (Path root : sourceRoots) {
+            sharedTypeSolver.add(new JavaParserTypeSolver(root));
+        }
 
+        ParserConfiguration parserConfiguration = new ParserConfiguration().setSymbolResolver(new JavaSymbolSolver(sharedTypeSolver));
+        ThreadLocal<JavaParser> parserFactory = ThreadLocal.withInitial(() -> new JavaParser(parserConfiguration));
+        ObjectMapper mapper = createObjectMapper(config.prettyPrint());
         AtomicInteger completed = new AtomicInteger(0);
-        List<IndexedType> indexed = Collections.synchronizedList(new ArrayList<>());
         ConcurrentLinkedQueue<ParseFailure> failures = new ConcurrentLinkedQueue<>();
+        ConcurrentLinkedQueue<IndexEntry> manifestEntries = new ConcurrentLinkedQueue<>();
 
         try (ForkJoinPool pool = new ForkJoinPool(threads)) {
-            pool.submit(() -> sourceFiles.parallelStream().forEach(file -> {
+            List<Callable<Void>> tasks = sourceFiles.stream().map(file -> (Callable<Void>) () -> {
                 JavaParser parser = parserFactory.get();
-                List<IndexedType> localIndexes = new ArrayList<>();
                 try {
                     parser.parse(file).getResult().ifPresentOrElse(cu -> {
-                        Path sourceRoot = sourceRoots.stream().filter(file::startsWith).findFirst().orElseThrow();
-                        new IndexVisitor(sourceRoot, outputRoot, localIndexes).visit(cu, null);
-                        if (!localIndexes.isEmpty()) {
-                            indexed.addAll(localIndexes);
+                        try {
+                            Path sourceRoot = sourceRoots.stream().filter(file::startsWith).findFirst().orElseThrow();
+                            List<IndexedType> localIndexes = new ArrayList<>();
+                            new IndexVisitor(sourceRoot, outputRoot, localIndexes).visit(cu, null);
+
+                            for (IndexedType indexedType : localIndexes) {
+                                Path outputPath = indexedType.outputPath();
+                                Files.createDirectories(outputPath.getParent());
+                                mapper.writeValue(outputPath.toFile(), indexedType.index());
+                                manifestEntries.add(new IndexEntry(indexedType.index().packageName(), indexedType.index().name(), indexedType.index().qualifiedName(), indexedType.index().kind()));
+                            }
+                        } catch (Exception e) {
+                            failures.add(new ParseFailure(file.toString(), e.getMessage()));
                         }
                     }, () -> failures.add(new ParseFailure(file.toString(), "No compilation unit produced")));
-                } catch (Exception e) {
-                    failures.add(new ParseFailure(file.toString(), e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
                 } finally {
                     int done = completed.incrementAndGet();
-                    float percent = done * 100 / (float) sourceFiles.size();
+                    float percent = done * 100f / sourceFiles.size();
                     System.out.printf("\rProgress : %.2f%% (%d/%d)", percent, done, sourceFiles.size());
                 }
-            })).get();
-            pool.shutdown();
+                return null;
+            }).toList();
+            pool.invokeAll(tasks);
         }
         System.out.println();
 
-        ObjectMapper mapper = createObjectMapper(config.prettyPrint());
-
-        List<IndexedType> writePlan = disambiguateOutputPaths(indexed);
-        for (IndexedType it : writePlan) {
-            Files.createDirectories(it.outputPath().getParent());
-            mapper.writeValue(it.outputPath().toFile(), it.index());
-        }
 
         if (!failures.isEmpty()) {
             mapper.writeValue(outputRoot.resolve("_failures.json").toFile(), failures);
         }
 
         ResourceSummary resourceSummary = writeResourceIndex(outputRoot, resourceRoots, resourceFiles, mapper);
-
-        List<IndexEntry> entries = writePlan.stream()
-                .map(it -> new IndexEntry(it.index().packageName(), it.index().name(), it.index().qualifiedName(), it.index().kind()))
-                .sorted(Comparator.comparing(IndexEntry::qualifiedName))
-                .toList();
-
+        List<IndexEntry> entries = manifestEntries.stream().sorted(Comparator.comparing(IndexEntry::qualifiedName)).toList();
         long packageCount = entries.stream().map(IndexEntry::packageName).distinct().count();
         Duration duration = Duration.between(started, Instant.now());
-
-        IndexManifest manifest = new IndexManifest(
-            Instant.now().toString(),
-            config.source() != null ? "source" : "dependency",
-            config.dependency(),
-            duration.toMillis(),
-            sourceFiles.size() - failures.size(),
-            failures.size(),
-            (int) packageCount,
-            writePlan.size(),
-            resourceSummary,
-            entries
-        );
+        IndexManifest manifest = new IndexManifest(Instant.now().toString(), config.source() != null ? "source" : "dependency", config.dependency(), duration.toMillis(), sourceFiles.size() - failures.size(), failures.size(), (int) packageCount, entries.size(), resourceSummary, entries);
 
         mapper.writeValue(outputRoot.resolve("manifest.json").toFile(), manifest);
 
         System.out.println("DONE in " + readableTime(duration));
         System.out.println("Output: " + outputRoot);
         System.out.println("Files parsed: " + manifest.filesParsed() + "/" + sourceFiles.size());
-        System.out.println("Types: " + writePlan.size());
+        System.out.println("Types: " + entries.size());
         System.out.println("Resources: " + resourceSummary.files().size());
     }
 
@@ -266,10 +256,7 @@ public class Helper {
 
     public static List<Path> findResourceRoots(Path rootFolder) throws IOException {
         try (Stream<Path> walk = Files.walk(rootFolder)) {
-            List<Path> standardRoots = walk.filter(p -> Files.isDirectory(p) && p.getFileName().toString().equals("resources") &&
-                            p.getParent() != null && p.getParent().getFileName().toString().equals("main") &&
-                            p.getParent().getParent() != null && p.getParent().getParent().getFileName().toString().equals("src"))
-                    .map(Path::toAbsolutePath).map(Path::normalize).sorted().toList();
+            List<Path> standardRoots = walk.filter(p -> Files.isDirectory(p) && p.getFileName().toString().equals("resources") && p.getParent() != null && p.getParent().getFileName().toString().equals("main") && p.getParent().getParent() != null && p.getParent().getParent().getFileName().toString().equals("src")).map(Path::toAbsolutePath).map(Path::normalize).sorted().toList();
             if (!standardRoots.isEmpty()) return standardRoots;
         }
         try (Stream<Path> walk = Files.walk(rootFolder)) {
@@ -292,25 +279,6 @@ public class Helper {
 
     public static Path toOutputPath(String qualifiedName) {
         return Paths.get(qualifiedName.replace('.', File.separatorChar) + ".json");
-    }
-
-    private static List<IndexedType> disambiguateOutputPaths(List<IndexedType> indexed) {
-        Map<Path, List<IndexedType>> byPath = indexed.stream().collect(Collectors.groupingBy(IndexedType::outputPath));
-        List<IndexedType> result = new ArrayList<>();
-        for (Map.Entry<Path, List<IndexedType>> entry : byPath.entrySet()) {
-            List<IndexedType> types = entry.getValue();
-            if (types.size() == 1) {
-                result.add(types.getFirst());
-            } else {
-                for (int i = 0; i < types.size(); i++) {
-                    IndexedType it = types.get(i);
-                    String origPath = it.outputPath().toString();
-                    types.set(i, new IndexedType(it.index(), Paths.get(origPath.replace(".json", "_" + i + ".json"))));
-                    result.add(types.get(i));
-                }
-            }
-        }
-        return result;
     }
 
     public static CompilationUnitInfo getCompilationUnitInfo(CompilationUnit cu) {
@@ -437,11 +405,7 @@ public class Helper {
             }
         });
 
-        return new ReferenceSummary(
-                types.stream().sorted().toList(),
-                methods.stream().sorted().toList(),
-                fields.stream().sorted().toList()
-        );
+        return new ReferenceSummary(types.stream().sorted().toList(), methods.stream().sorted().toList(), fields.stream().sorted().toList());
     }
 
     public static String resolveType(Type type) {
@@ -460,17 +424,9 @@ public class Helper {
             Path root = resourceRoots.stream().filter(file::startsWith).findFirst().orElseThrow();
             Path relative = root.relativize(file);
             String sourceSet = root.getParent() != null ? root.getParent().getFileName().toString() : "_unknown";
-            String module = root.getParent() != null && root.getParent().getParent() != null && root.getParent().getParent().getParent() != null ?
-                    root.getParent().getParent().getParent().getFileName().toString() : "_root";
+            String module = root.getParent() != null && root.getParent().getParent() != null && root.getParent().getParent().getParent() != null ? root.getParent().getParent().getParent().getFileName().toString() : "_root";
 
-            ResourceEntry entry = new ResourceEntry(
-                file.getFileName().toString(),
-                module,
-                sourceSet,
-                getFileExtension(file),
-                Files.size(file),
-                (isTextFile(file)) ? Files.readAllLines(file).size() : 0
-            );
+            ResourceEntry entry = new ResourceEntry(file.getFileName().toString(), module, sourceSet, getFileExtension(file), Files.size(file), (isTextFile(file)) ? Files.readAllLines(file).size() : 0);
 
             Path outputPath = resourceOutputRoot.resolve(module).resolve(sourceSet).resolve(relative + ".json");
             Files.createDirectories(outputPath.getParent());
@@ -492,18 +448,17 @@ public class Helper {
     }
 
     static String readableTime(Duration duration) {
-        long millis = duration.toMillis();
-        long seconds = millis / 1000;
-        long minutes = seconds / 60;
-        long hours = minutes / 60;
+        long hours = duration.toHours();
+        long minutes = duration.toMinutesPart();
+        int seconds = duration.toSecondsPart();
+        int millis = duration.toMillisPart();
 
-        var time = "";
-        if (hours > 0) time += hours + "h ";
-        if (minutes > 0) time += minutes + "m ";
-        if (seconds > 0) time += seconds + "s ";
-        if ((millis % 1000) > 0) time += (millis % 1000) + "ms";
-        if (time.isEmpty()) time = "0s";
+        StringBuilder sb = new StringBuilder();
+        if (hours > 0) sb.append(hours).append("h ");
+        if (minutes > 0) sb.append(minutes).append("m ");
+        if (seconds > 0) sb.append(seconds).append("s ");
+        if (millis > 0) sb.append(millis).append("ms");
 
-        return time;
+        return sb.isEmpty() ? "0ms" : sb.toString().trim();
     }
 }
