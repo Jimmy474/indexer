@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParserConfiguration;
+import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.*;
 import com.github.javaparser.ast.expr.FieldAccessExpr;
@@ -19,6 +20,7 @@ import com.github.javaparser.ast.type.Type;
 import com.github.javaparser.javadoc.Javadoc;
 import com.github.javaparser.symbolsolver.JavaSymbolSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
 
@@ -55,6 +57,7 @@ public class Helper {
         String preparedDependency = null;
         String output = "library-index";
         boolean prettyPrint = false;
+        String classpath = null;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -78,6 +81,9 @@ public class Helper {
                     printUsage();
                     System.exit(0);
                     break;
+                case "--classpath":
+                    classpath = args[++i];
+                    break;
                 default:
                     throw new RuntimeException("Unknown argument: " + args[i]);
             }
@@ -91,16 +97,20 @@ public class Helper {
             throw new RuntimeException("Missing required argument: [--source] or [--prepared-dependency --dependency]");
         }
 
+        if(classpath == null) {
+            throw new RuntimeException("Missing required argument: --classpath");
+        }
+
         Path outputRoot = Paths.get(output);
 
         if (preparedDependency != null) {
-            DependencyCoordinate coordinate = parseDependencyCoordinate(dependency);
-            return new IndexerConfig(null, Paths.get(preparedDependency), coordinate.getNotation(), outputRoot, prettyPrint);
+            String coordinates = parseDependencyCoordinate(dependency).stream().map(DependencyCoordinate::getNotation).collect(Collectors.joining(";"));
+            return new IndexerConfig(null, classpath, Paths.get(preparedDependency), coordinates, outputRoot, prettyPrint);
         } else if (dependency != null) {
-            DependencyCoordinate coordinate = parseDependencyCoordinate(dependency);
-            throw new RuntimeException("Dependency source locations are resolved by Gradle. Use: .\\gradlew.bat indexDependency -PindexerDependency=" + coordinate.getNotation());
+            String coordinates = parseDependencyCoordinate(dependency).stream().map(DependencyCoordinate::getNotation).collect(Collectors.joining(";"));
+            throw new RuntimeException("Dependency source locations are resolved by Gradle. Use: .\\gradlew.bat indexDependency -PindexerDependency=" + coordinates);
         } else {
-            return new IndexerConfig(Paths.get(source), null, null, outputRoot, prettyPrint);
+            return new IndexerConfig(Paths.get(source), classpath,null, null, outputRoot, prettyPrint);
         }
     }
 
@@ -111,12 +121,14 @@ public class Helper {
         System.out.println("  .\\gradlew.bat indexDependency -PindexerDependency=<group:artifact:version> -PindexerOutput=<output dir name>");
     }
 
-    public static DependencyCoordinate parseDependencyCoordinate(String notation) {
-        String[] parts = notation.split(":");
-        if (parts.length != 3) {
-            throw new RuntimeException("Dependency must use group:artifact:version notation, got: " + notation);
-        }
-        return new DependencyCoordinate(parts[0], parts[1], parts[2]);
+    public static List<DependencyCoordinate> parseDependencyCoordinate(String notation) {
+        return Arrays.stream(notation.split(";")).map(dependency -> {
+            String[] parts = dependency.split(":");
+            if (parts.length != 3) {
+                throw new RuntimeException("Dependency must use group:artifact:version notation, got: " + dependency);
+            }
+            return new DependencyCoordinate(parts[0], parts[1], parts[2]);
+        }).toList();
     }
 
     public static void runIndexer(IndexerConfig config) throws Exception {
@@ -162,12 +174,22 @@ public class Helper {
 
         CombinedTypeSolver sharedTypeSolver = new CombinedTypeSolver();
         sharedTypeSolver.add(new ReflectionTypeSolver());
-
         for (Path root : sourceRoots) {
+            System.out.println("Adding " + root + " to JavaParserTypeSolver");
             sharedTypeSolver.add(new JavaParserTypeSolver(root));
         }
+        if (config.classpath() != null && !config.classpath().isBlank()) {
+            String[] entries = config.classpath().split(File.pathSeparator);
+            for (String entry : entries) {
+                if (!entry.endsWith(".jar")) continue;
+                System.out.println("Adding " + entry + " to JarTypeSolver");
+                try {sharedTypeSolver.add(new JarTypeSolver(entry));} catch (Exception ignored) {}
+            }
+        }
 
-        ParserConfiguration parserConfiguration = new ParserConfiguration().setSymbolResolver(new JavaSymbolSolver(sharedTypeSolver));
+        JavaSymbolSolver symbolSolver = new JavaSymbolSolver(sharedTypeSolver);
+        StaticJavaParser.getParserConfiguration().setSymbolResolver(symbolSolver);
+        ParserConfiguration parserConfiguration = new ParserConfiguration().setSymbolResolver(symbolSolver);
         ThreadLocal<JavaParser> parserFactory = ThreadLocal.withInitial(() -> new JavaParser(parserConfiguration));
         ObjectMapper mapper = createObjectMapper(config.prettyPrint());
         AtomicInteger completed = new AtomicInteger(0);
@@ -270,7 +292,7 @@ public class Helper {
         if (Files.exists(path)) {
             try (Stream<Path> walk = Files.walk(path)) {
                 walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(file -> {
-                    var _ = file.delete();
+                    boolean deleted = file.delete();
                 });
             }
         }
@@ -380,40 +402,16 @@ public class Helper {
         Set<String> methods = new HashSet<>();
         Set<String> fields = new HashSet<>();
 
-        node.findAll(Type.class).forEach(t -> {
-            try {
-                types.add(t.resolve().describe());
-            } catch (Exception ignored) {
-            }
-        });
-        node.findAll(MethodCallExpr.class).forEach(mc -> {
-            try {
-                methods.add(mc.resolve().getQualifiedSignature());
-            } catch (Exception ignored) {
-            }
-        });
-        node.findAll(ObjectCreationExpr.class).forEach(oc -> {
-            try {
-                methods.add(oc.resolve().getQualifiedSignature());
-            } catch (Exception ignored) {
-            }
-        });
-        node.findAll(FieldAccessExpr.class).forEach(fa -> {
-            try {
-                fields.add(fa.resolve().getName());
-            } catch (Exception ignored) {
-            }
-        });
+        node.findAll(Type.class).forEach(t -> types.add(t.resolve().describe()));
+        node.findAll(MethodCallExpr.class).forEach(mc -> methods.add(mc.resolve().getQualifiedSignature()));
+        node.findAll(ObjectCreationExpr.class).forEach(oc -> methods.add(oc.resolve().getQualifiedSignature()));
+        node.findAll(FieldAccessExpr.class).forEach(fa -> fields.add(fa.resolve().getName()));
 
         return new ReferenceSummary(types.stream().sorted().toList(), methods.stream().sorted().toList(), fields.stream().sorted().toList());
     }
 
     public static String resolveType(Type type) {
-        try {
-            return type.resolve().describe();
-        } catch (Exception e) {
-            return type.asString();
-        }
+        return type.resolve().describe();
     }
 
     public static ResourceSummary writeResourceIndex(Path outputRoot, List<Path> resourceRoots, List<Path> resourceFiles, ObjectMapper mapper) throws IOException {

@@ -15,7 +15,7 @@ import java.util.stream.Stream;
 
 public class DecompilerUtility {
 
-    static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws IOException {
         if (args.length < 2) {
             System.out.println("Usage: DecompilerUtility <input_dir_or_jar> <output_dir>");
             return;
@@ -24,10 +24,12 @@ public class DecompilerUtility {
         Path inputPath;
         Path outputPath;
         try {
-            inputPath = Path.of(args[0]).toRealPath().normalize();
-            outputPath = Path.of(args[1]).toRealPath().normalize();
-        } catch (IOException e) {
+            inputPath = Path.of(args[0]).toAbsolutePath().normalize();
+            outputPath = Path.of(args[1]).toAbsolutePath().normalize();
+        } catch (Exception e) {
             System.err.println("The file does not exist or is inaccessible: " + e.getMessage());
+            e.printStackTrace();
+            System.exit(1);
             return;
         }
         File input = inputPath.toFile();
@@ -35,10 +37,11 @@ public class DecompilerUtility {
 
         if (!input.exists()) {
             System.out.println("Input does not exist: " + input.getAbsolutePath());
+            System.exit(1);
             return;
         }
 
-        var _ = output.mkdirs();
+        boolean folderCreated = output.mkdirs();
 
         List<File> classFiles;
         if (input.isDirectory()) {
@@ -56,6 +59,7 @@ public class DecompilerUtility {
 
         if (classFiles.isEmpty()) {
             System.out.println("No class files found to decompile.");
+            System.exit(1);
             return;
         }
 
@@ -79,14 +83,14 @@ public class DecompilerUtility {
 
             System.gc();
         }
-        System.out.println("\nDecompilation complete.");
+        System.out.println("Decompilation complete.");
     }
 
     private record SimpleResultSaver(File outputFolder) implements IResultSaver {
 
         @Override
         public void saveFolder(String path) {
-            var _ = new File(outputFolder, path != null ? path : "").mkdirs();
+            new File(outputFolder, path != null ? path : "").mkdirs();
         }
 
         @Override
@@ -97,7 +101,7 @@ public class DecompilerUtility {
         public void saveClassFile(String path, String qualifiedName, String entryName, String content, int[] mapping) {
             if (content != null && entryName != null) {
                 File target = new File(outputFolder, entryName.replace(".class", ".java"));
-                var _ = target.getParentFile().mkdirs();
+                target.getParentFile().mkdirs();
                 try {
                     Files.writeString(target.toPath(), content);
                 } catch (IOException e) {
@@ -123,7 +127,7 @@ public class DecompilerUtility {
             if (content != null && entryName != null) {
                 String name = entryName.endsWith(".class") ? entryName.replace(".class", ".java") : entryName;
                 File target = new File(outputFolder, name);
-                var _ = target.getParentFile().mkdirs();
+                target.getParentFile().mkdirs();
                 try {
                     Files.writeString(target.toPath(), content);
                 } catch (IOException e) {

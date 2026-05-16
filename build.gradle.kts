@@ -16,6 +16,9 @@ version = "1.0-SNAPSHOT"
 repositories {
     mavenCentral()
     maven("https://maven.fabricmc.net/")
+    maven {
+        url = uri("${projectDir}/libs")
+    }
 }
 
 dependencies {
@@ -23,12 +26,13 @@ dependencies {
     implementation("tools.jackson.core:jackson-databind:3.1.3")
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.21.3")
     implementation("net.fabricmc.fabric-api:fabric-api:0.146.1+26.1.2")
+    implementation("com.mojang:minecraft:26.1.2")
     implementation("org.vineflower:vineflower:1.12.0")
 }
 
 java {
     toolchain {
-        languageVersion.set(JavaLanguageVersion.of(25))
+        languageVersion.set(JavaLanguageVersion.of(21))
     }
 }
 
@@ -44,12 +48,12 @@ data class DependencyCoordinate(val group: String, val artifact: String, val ver
     val notation: String get() = "$group:$artifact:$version"
 }
 
-fun parseCoordinate(notation: String): DependencyCoordinate {
-    val parts = notation.split(":")
-
-    require(parts.size == 3) { "Use group:artifact:version for indexerDependency, got: $notation" }
-
-    return DependencyCoordinate(parts[0], parts[1], parts[2])
+fun parseCoordinate(notation: String): List<DependencyCoordinate> {
+    return notation.split(";").map {
+        val parts = it.split(":")
+        require(parts.size == 3) { "Use group:artifact:version for indexerDependency, got: $it" }
+        DependencyCoordinate(parts[0], parts[1], parts[2])
+    }
 }
 
 fun safeDependencyName(notation: String): String {
@@ -113,7 +117,7 @@ fun readDependenciesFromPom(pom: File): List<DependencyCoordinate> {
     return dependencies.sortedBy { it.artifact }
 }
 
-fun extractSourceJarForIndexing(sourceJar: File, moduleRoot: File) {
+fun extractSourceJarForIndexing(sourceJar: File, moduleRoot: File, onlyResources: Boolean = false) {
     ZipInputStream(Files.newInputStream(sourceJar.toPath())).use { zip ->
         generateSequence { zip.nextEntry }.forEach { entry ->
             if (entry.isDirectory) {
@@ -126,7 +130,12 @@ fun extractSourceJarForIndexing(sourceJar: File, moduleRoot: File) {
                 "Unsafe zip entry in $sourceJar: ${entry.name}"
             }
 
-            val targetRoot = if (entry.name.endsWith(".java")) {
+            val isJava = entry.name.endsWith(".java")
+            if (onlyResources && isJava) {
+                return@forEach
+            }
+
+            val targetRoot = if (isJava) {
                 moduleRoot.toPath().resolve("src").resolve("main").resolve("java")
             } else {
                 moduleRoot.toPath().resolve("src").resolve("main").resolve("resources")
@@ -159,6 +168,7 @@ val preparedDependencySources = indexerDependency.map {
 
 tasks.register("prepareIndexerDependencySources") {
     description = "prepare sources for indexing a dependency"
+    dependsOn("classes")
     inputs.property("indexerDependency", indexerDependency)
     inputs.property("indexerTransitive", indexerTransitive)
     outputs.dir(preparedDependencySources)
@@ -171,16 +181,19 @@ tasks.register("prepareIndexerDependencySources") {
         delete(outputDir)
         outputDir.mkdirs()
 
-        val modules = if (isTransitive) {
-            val pom = resolveDetachedArtifact(requested, "pom")
-            val dependencies = pom?.let { readDependenciesFromPom(it) }.orEmpty()
-            (listOf(requested) + dependencies).distinctBy { it.notation }
-        } else {
-            listOf(requested)
-        }
+        val modules = requested.flatMap { coords ->
+            if (isTransitive) {
+                val pom = resolveDetachedArtifact(coords, "pom")
+                val dependencies = pom?.let { readDependenciesFromPom(it) }.orEmpty()
+                (listOf(coords) + dependencies).distinctBy { it.notation }
+            } else {
+                listOf(coords)
+            }
+        }.distinctBy { it.notation }
 
         var prepared = 0
 
+        logger.lifecycle("Preparing ${modules.size} source artifacts for ${requested.joinToString(){it.notation}}...")
         modules.forEach { module ->
             var sourceJar = resolveDetachedArtifact(module, "sources")
             var usingFallback = false
@@ -193,7 +206,7 @@ tasks.register("prepareIndexerDependencySources") {
             }
 
             if (sourceJar == null) {
-                if (module.notation == requested.notation) {
+                if (requested.any { it.notation == module.notation }) {
                     error("Could not resolve sources or main artifact for ${module.notation}")
                 }
 
@@ -201,11 +214,28 @@ tasks.register("prepareIndexerDependencySources") {
                 return@forEach
             }
 
+            val moduleRoot = outputDir.resolve(module.artifact)
             if (usingFallback) {
-                logger.lifecycle("Using main JAR as fallback for ${module.notation} (sources not found)")
+                logger.lifecycle("Decompiling ${module.notation} (sources not found)")
+                val inputJar = sourceJar.absolutePath
+                val outputSrc = moduleRoot.resolve("src").resolve("main").resolve("java").absolutePath
+                val cp = sourceSets.main.get().runtimeClasspath.asPath
+                
+                val process = ProcessBuilder("java", "-cp", cp, "com.jimmy.indexer.DecompilerUtility", inputJar, outputSrc)
+                    .redirectErrorStream(true)
+                    .start()
+                
+                val output = process.inputStream.bufferedReader().readText()
+                val exitCode = process.waitFor()
+                if (exitCode != 0) {
+                    logger.lifecycle("Decompilation Output:\n$output")
+                    error("Decompilation failed for ${module.notation} with exit code $exitCode")
+                }
+                
+                extractSourceJarForIndexing(sourceJar, moduleRoot, onlyResources = true)
+            } else {
+                extractSourceJarForIndexing(sourceJar, moduleRoot)
             }
-
-            extractSourceJarForIndexing(sourceJar, outputDir.resolve(module.artifact))
             prepared++
         }
 
@@ -225,7 +255,8 @@ tasks.register<JavaExec>("indexDependency") {
             "--prepared-dependency", preparedDependencySources.get().absolutePath,
             "--dependency", indexerDependency.get(),
             "--output", indexerOutput.get(),
-            "--pretty", indexerPrettyPrint.get().toString()
+            "--pretty", indexerPrettyPrint.get().toString(),
+            "--classpath", classpath.asPath
         )
     }
 }
