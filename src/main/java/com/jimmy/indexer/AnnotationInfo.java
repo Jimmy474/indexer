@@ -1,4 +1,6 @@
 package com.jimmy.indexer;
 
-public record AnnotationInfo(String name, String values) {
+import java.util.Map;
+
+public record AnnotationInfo(String name, Map<String,String> values) {
 }

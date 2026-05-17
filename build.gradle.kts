@@ -30,7 +30,7 @@ val indexerEnv by configurations.creating {
 }
 
 dependencies {
-    implementation("com.github.javaparser:javaparser-symbol-solver-core:3.28.0")
+    implementation("fr.inria.gforge.spoon:spoon-core:11.3.1-beta-8")
     implementation("tools.jackson.core:jackson-databind:3.1.3")
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.21.3")
     implementation("org.vineflower:vineflower:1.12.0")
@@ -39,16 +39,19 @@ dependencies {
     indexerEnv("net.fabricmc:fabric-loader:0.18.4")
     indexerEnv("com.mojang:minecraft:26.1.2")
     indexerEnv("org.spongepowered:mixin:0.8.7")
+    indexerEnv("org.spongepowered:spongeapi:14.0.0")
     indexerEnv("org.jetbrains:annotations:26.0.2")
 
     indexerEnv("com.mojang:datafixerupper:8.0.16")
-    indexerEnv("com.mojang:brigadier:1.0.18")
+    indexerEnv("com.mojang:brigadier:1.2.9")
     indexerEnv("com.mojang:authlib:3.13.56")
+    indexerEnv("com.mojang:logging:1.2.7")
     indexerEnv("com.mojang:jtracy:1.0.29")
     indexerEnv("org.joml:joml:1.10.8")
     indexerEnv("io.github.llamalad7:mixinextras-fabric:0.5.4")
     indexerEnv("io.netty:netty-all:4.2.13.Final")
     indexerEnv("org.objectweb.asm:org.objectweb.asm:3.3.1.v201105211655")
+    indexerEnv("org.jspecify:jspecify:1.0.0")
 }
 
 java {

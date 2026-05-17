@@ -4,41 +4,22 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
-import com.github.javaparser.JavaParser;
-import com.github.javaparser.ParserConfiguration;
-import com.github.javaparser.StaticJavaParser;
-import com.github.javaparser.ast.CompilationUnit;
-import com.github.javaparser.ast.body.*;
-import com.github.javaparser.ast.expr.FieldAccessExpr;
-import com.github.javaparser.ast.expr.MethodCallExpr;
-import com.github.javaparser.ast.expr.ObjectCreationExpr;
-import com.github.javaparser.ast.Modifier;
-import com.github.javaparser.ast.nodeTypes.NodeWithModifiers;
-import com.github.javaparser.ast.nodeTypes.NodeWithTypeParameters;
-import com.github.javaparser.ast.nodeTypes.NodeWithJavadoc;
-import com.github.javaparser.ast.type.Type;
-import com.github.javaparser.javadoc.Javadoc;
-import com.github.javaparser.symbolsolver.JavaSymbolSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.*;
+import spoon.Launcher;
+import spoon.reflect.CtModel;
+import spoon.reflect.declaration.CtType;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.URL;
-import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
-
-import static com.github.javaparser.ast.Node.SYMBOL_RESOLVER_KEY;
 
 public class Helper {
 
@@ -136,127 +117,78 @@ public class Helper {
         Instant started = Instant.now();
         Path rootFolder = config.source() != null ? config.source().toAbsolutePath().normalize() : config.preparedDependency().toAbsolutePath().normalize();
         Path outputRoot = config.output().toAbsolutePath().normalize();
-        List<Path> sourceRoots = findSourceRoots(rootFolder);
-        List<Path> resourceRoots = findResourceRoots(rootFolder);
 
         recreateDirectory(outputRoot);
 
-        List<Path> sourceFiles;
-        try (Stream<Path> stream = sourceRoots.stream().flatMap(root -> {
-            try {
-                return Files.walk(root);
-            } catch (IOException e) {
-                return Stream.empty();
-            }
-        })) {
-            sourceFiles = stream.filter(p -> p.toString().endsWith(".java")).distinct().sorted().toList();
-        }
-
+        List<Path> resourceRoots = findResourceRoots(rootFolder);
         List<Path> resourceFiles;
         try (Stream<Path> stream = resourceRoots.stream().flatMap(root -> {
-            try {
-                return Files.walk(root);
-            } catch (IOException e) {
-                return Stream.empty();
-            }
+            try { return Files.walk(root); } catch (IOException e) { return Stream.empty(); }
         })) {
             resourceFiles = stream.filter(p -> !Files.isDirectory(p)).distinct().sorted().toList();
         }
 
-        int threads = Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, 5);
+        List<File> sourceFiles = new ArrayList<>();
+        try (Stream<Path> paths = Files.walk(rootFolder)) {
+            paths.filter(Files::isRegularFile)
+                    .filter(p -> p.toString().endsWith(".java"))
+                    .forEach(p -> sourceFiles.add(p.toFile()));
+        }
+
+        int threads = Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, 16);
         String mode = config.source() != null ? "source" : "dependency";
 
-        System.out.println("Found " + sourceRoots.size() + " source roots");
-        System.out.println("Found " + sourceFiles.size() + " Java files");
-        System.out.println("Found " + resourceRoots.size() + " resource roots");
-        System.out.println("Found " + resourceFiles.size() + " resource files");
         System.out.println("Input mode: " + mode + (config.dependency() != null ? " (" + config.dependency() + ")" : ""));
-        System.out.println("Using " + threads + " worker threads");
+        System.out.println("Found " + sourceFiles.size() + " total Java files.");
+        System.out.println("Using " + threads + " worker threads for JSON serialization");
 
-        CombinedTypeSolver sharedTypeSolver = new CombinedTypeSolver();
+        Launcher launcher = new Launcher();
+        launcher.getEnvironment().setNoClasspath(true);
+        launcher.getEnvironment().setIgnoreSyntaxErrors(true);
+
         if (config.classpath() != null && !config.classpath().isBlank()) {
-            String[] entries = config.classpath().split(File.pathSeparator);
-            List<URL> urls = new ArrayList<>();
-
-            for (String entry : entries) {
-                try {
-                    urls.add(new File(entry).toURI().toURL());
-                } catch (Exception e) {
-                    System.err.println("Invalid classpath entry: " + entry);
-                }
-            }
-
-            URLClassLoader targetClassLoader = new URLClassLoader(urls.toArray(new URL[0]), null);
-
-            System.out.println("Adding " + urls.size() + " classpath entries via ClassLoaderTypeSolver");
-            sharedTypeSolver.add(new ClassLoaderTypeSolver(targetClassLoader));
+            launcher.getEnvironment().setSourceClasspath(config.classpath().split(File.pathSeparator));
         }
-        for (Path root : sourceRoots) {
-            System.out.println("Adding " + root + " to JavaParserTypeSolver");
-            sharedTypeSolver.add(new JavaParserTypeSolver(root));
-        }
-        sharedTypeSolver.add(new ReflectionTypeSolver());
 
-        JavaSymbolSolver symbolSolver = new JavaSymbolSolver(sharedTypeSolver);
-        ParserConfiguration parserConfiguration = new ParserConfiguration().setSymbolResolver(symbolSolver);
-        StaticJavaParser.setConfiguration(parserConfiguration);
-        StaticJavaParser.getParserConfiguration().setSymbolResolver(symbolSolver);
-        ThreadLocal<JavaParser> parserFactory = ThreadLocal.withInitial(() -> new JavaParser(parserConfiguration));
+        for (File f : sourceFiles) {
+            launcher.addInputResource(f.getAbsolutePath());
+        }
+
+        System.out.println("Building Spoon AST Model (Lenient Mode)...");
+        launcher.buildModel();
+        CtModel model = launcher.getModel();
+        List<CtType<?>> allTypes = new ArrayList<>(model.getAllTypes());
+        System.out.println("Model built successfully. Found " + allTypes.size() + " types. Generating JSON...");
+
         ObjectMapper mapper = createObjectMapper(config.prettyPrint());
-        AtomicInteger completed = new AtomicInteger(0);
         ConcurrentLinkedQueue<ParseFailure> failures = new ConcurrentLinkedQueue<>();
         ConcurrentLinkedQueue<IndexEntry> manifestEntries = new ConcurrentLinkedQueue<>();
+        AtomicInteger totalCompleted = new AtomicInteger(0);
 
-        try (ForkJoinPool pool = new ForkJoinPool(threads)) {
-            List<Callable<Void>> tasks = sourceFiles.stream().map(file -> (Callable<Void>) () -> {
-                JavaParser parser = parserFactory.get();
-                try {
-                    parser.parse(file).getResult().ifPresentOrElse(cu -> {
-                        cu.setData(SYMBOL_RESOLVER_KEY, symbolSolver);
+        allTypes.parallelStream().forEach(type -> {
+            if (type.getQualifiedName().startsWith("org.spongepowered.include")) {
+                return;
+            }
 
-                        Path sourceRoot = sourceRoots.stream().filter(file::startsWith).findFirst().orElseThrow();
-                        List<IndexedType> localIndexes = new ArrayList<>();
+            try {
+                SpoonTypeIndexer indexer = new SpoonTypeIndexer();
+                TypeIndex index = indexer.createIndex(type);
 
-                        try {
-                            new IndexVisitor(sourceRoot, outputRoot, localIndexes).visit(cu, null);
-                        } catch (Throwable visitorError) {
-                            System.err.println("\n[Warning] Visitor encountered partial type resolution issues in " + file.getFileName() + ": " + visitorError.getMessage());
-                        }
+                Path outputPath = outputRoot.resolve(index.packageName().replace('.', File.separatorChar)).resolve(index.name() + ".json");
+                Files.createDirectories(outputPath.getParent());
+                mapper.writeValue(outputPath.toFile(), index);
 
-                        if (!localIndexes.isEmpty()) {
-                            for (IndexedType indexedType : localIndexes) {
-                                try {
-                                    Path outputPath = indexedType.outputPath();
-                                    Files.createDirectories(outputPath.getParent());
-                                    mapper.writeValue(outputPath.toFile(), indexedType.index());
-                                    manifestEntries.add(new IndexEntry(
-                                            indexedType.index().packageName(),
-                                            indexedType.index().name(),
-                                            indexedType.index().qualifiedName(),
-                                            indexedType.index().kind()
-                                    ));
-                                } catch (Exception writeError) {
-                                    System.err.println("\n[Error] Failed to write index JSON file for " + file.getFileName() + ": " + writeError.getMessage());
-                                }
-                            }
-                        } else {
-                            System.out.println("\n[Info] Parsed " + file.getFileName() + " successfully, but no indexed types were extracted.");
-                        }
+                manifestEntries.add(new IndexEntry(index.packageName(), index.name(), index.qualifiedName(), index.kind()));
 
-                    }, () -> failures.add(new ParseFailure(file.toString(), "No compilation unit produced")));
-                } catch (Exception e) {
-                    System.err.println("Failed to parse " + file + ": " + e);
-                } finally {
-                    int done = completed.incrementAndGet();
-                    float percent = done * 100f / sourceFiles.size();
-                    System.out.printf("\rProgress : %.2f%% (%d/%d)", percent, done, sourceFiles.size());
+                int current = totalCompleted.incrementAndGet();
+                synchronized (System.out) {
+                    System.out.printf("\rProgress: %d files processed...", current);
                 }
-                return null;
-            }).toList();
-            pool.invokeAll(tasks);
-        }
+            } catch (Exception e) {
+                failures.add(new ParseFailure(type.getQualifiedName(), e.getMessage()));
+            }
+        });
         System.out.println();
-
 
         if (!failures.isEmpty()) {
             mapper.writeValue(outputRoot.resolve("_failures.json").toFile(), failures);
@@ -266,15 +198,17 @@ public class Helper {
         List<IndexEntry> entries = manifestEntries.stream().sorted(Comparator.comparing(IndexEntry::qualifiedName)).toList();
         long packageCount = entries.stream().map(IndexEntry::packageName).distinct().count();
         Duration duration = Duration.between(started, Instant.now());
-        IndexManifest manifest = new IndexManifest(Instant.now().toString(), config.source() != null ? "source" : "dependency", config.dependency(), duration.toMillis(), sourceFiles.size() - failures.size(), failures.size(), (int) packageCount, entries.size(), resourceSummary, entries);
+
+        IndexManifest manifest = new IndexManifest(Instant.now().toString(), config.source() != null ? "source" : "dependency", config.dependency(), duration.toMillis(), entries.size(), failures.size(), (int) packageCount, entries.size(), resourceSummary, entries);
 
         mapper.writeValue(outputRoot.resolve("manifest.json").toFile(), manifest);
 
-        System.out.println("DONE in " + readableTime(duration));
+        System.out.println("\nDONE in " + readableTime(duration));
         System.out.println("Output: " + outputRoot);
-        System.out.println("Files parsed: " + manifest.filesParsed() + "/" + sourceFiles.size());
-        System.out.println("Types: " + entries.size());
-        System.out.println("Resources: " + resourceSummary.files().size());
+        System.out.println("Types indexed successfully: " + entries.size());
+        if (!failures.isEmpty()) {
+            System.out.println("Failed types: " + failures.size() + " (See _failures.json)");
+        }
     }
 
     public static List<Path> findSourceRoots(Path rootFolder) throws IOException {
@@ -329,157 +263,6 @@ public class Helper {
 
     public static Path toOutputPath(String qualifiedName) {
         return Paths.get(qualifiedName.replace('.', File.separatorChar) + ".json");
-    }
-
-    public static CompilationUnitInfo getCompilationUnitInfo(CompilationUnit cu) {
-        if (cu == null) return new CompilationUnitInfo();
-        List<ImportInfo> imports = cu.getImports().stream().map(id -> new ImportInfo(id.getNameAsString(), id.isStatic(), id.isAsterisk())).toList();
-        return new CompilationUnitInfo(imports);
-    }
-
-    public static NestingInfo getNestingInfo(TypeDeclaration<?> node) {
-        String enclosing = null;
-        if (node.getParentNode().isPresent() && node.getParentNode().get() instanceof TypeDeclaration) {
-            enclosing = ((TypeDeclaration<?>) node.getParentNode().get()).getFullyQualifiedName().orElse(null);
-        }
-        boolean isLocal = (node instanceof ClassOrInterfaceDeclaration) && ((ClassOrInterfaceDeclaration) node).isLocalClassDeclaration();
-        return new NestingInfo(enclosing, node.isNestedType(), isLocal, false);
-    }
-
-    public static DeclarationInfo getDeclarationInfo(NodeWithJavadoc<?> node) {
-        String javadoc = node.getJavadoc().map(Javadoc::toText).orElse(null);
-        DeclarationFlags flags = null;
-        List<AnnotationInfo> annotations = List.of();
-        if (node instanceof BodyDeclaration<?> bd) {
-            flags = getDeclarationFlags(bd);
-            annotations = bd.getAnnotations().stream().map(a -> new AnnotationInfo(a.getNameAsString(), a.toString())).toList();
-        }
-        return new DeclarationInfo(javadoc, flags, annotations);
-    }
-
-    private static DeclarationFlags getDeclarationFlags(BodyDeclaration<?> node) {
-        boolean isPublic = false;
-        boolean isPrivate = false;
-        boolean isProtected = false;
-        boolean isStatic = false;
-        boolean isFinal = false;
-        boolean isAbstract = false;
-
-        if (node instanceof NodeWithModifiers<?> nwm) {
-            isPublic = nwm.hasModifier(Modifier.Keyword.PUBLIC);
-            isPrivate = nwm.hasModifier(Modifier.Keyword.PRIVATE);
-            isProtected = nwm.hasModifier(Modifier.Keyword.PROTECTED);
-            isStatic = nwm.hasModifier(Modifier.Keyword.STATIC);
-            isFinal = nwm.hasModifier(Modifier.Keyword.FINAL);
-            isAbstract = nwm.hasModifier(Modifier.Keyword.ABSTRACT);
-        }
-        boolean isInterface = node instanceof ClassOrInterfaceDeclaration && ((ClassOrInterfaceDeclaration) node).isInterface();
-        boolean isEnum = node instanceof EnumDeclaration;
-        boolean isAnnotation = node instanceof AnnotationDeclaration;
-
-        return new DeclarationFlags(isPublic, isPrivate, isProtected, isStatic, isFinal, isAbstract, isInterface, isEnum, isAnnotation);
-    }
-
-    public static HierarchyInfo getHierarchyInfo(TypeDeclaration<?> node) {
-        String superclass = null;
-        List<String> interfaces = List.of();
-        if (node instanceof ClassOrInterfaceDeclaration cid) {
-            superclass = cid.getExtendedTypes().stream().findFirst().map(Helper::resolveType).orElse(null);
-            interfaces = cid.getImplementedTypes().stream().map(Helper::resolveType).toList();
-        } else if (node instanceof EnumDeclaration ed) {
-            interfaces = ed.getImplementedTypes().stream().map(Helper::resolveType).toList();
-        }
-        return new HierarchyInfo(superclass, interfaces);
-    }
-
-    public static List<TypeParameterInfo> getTypeParameterInfo(TypeDeclaration<?> node) {
-        if (node instanceof NodeWithTypeParameters) {
-            return ((NodeWithTypeParameters<?>) node).getTypeParameters().stream().map(tp -> new TypeParameterInfo(tp.getNameAsString(), tp.getTypeBound().stream().map(Helper::resolveType).collect(Collectors.joining(" & ")))).toList();
-        }
-        return Collections.emptyList();
-    }
-
-    public static EnumConstantInfo getEnumConstantInfo(EnumConstantDeclaration node) {
-        return new EnumConstantInfo(node.getNameAsString(), getDeclarationInfo(node));
-    }
-
-    public static List<FieldInfo> getFieldInfo(FieldDeclaration node) {
-        return node.getVariables().stream().map(v -> new FieldInfo(v.getNameAsString(), resolveType(v.getType()), getDeclarationInfo(node))).toList();
-    }
-
-    public static InitializerInfo getInitializerInfo(InitializerDeclaration node) {
-        return new InitializerInfo(node.isStatic(), getDeclarationInfo(node));
-    }
-
-    public static ConstructorInfo getConstructorInfo(ConstructorDeclaration node) {
-        List<ParameterInfo> parameters = node.getParameters().stream().map(p -> new ParameterInfo(p.getNameAsString(), resolveType(p.getType()))).toList();
-        return new ConstructorInfo(node.getNameAsString(), parameters, getDeclarationInfo(node));
-    }
-
-    public static MethodInfo getMethodInfo(MethodDeclaration node) {
-        List<ParameterInfo> parameters = node.getParameters().stream().map(p -> new ParameterInfo(p.getNameAsString(), resolveType(p.getType()))).toList();
-        return new MethodInfo(node.getNameAsString(), resolveType(node.getType()), parameters, getDeclarationInfo(node));
-    }
-
-    public static AnnotationMemberInfo getAnnotationMemberInfo(AnnotationMemberDeclaration node) {
-        return new AnnotationMemberInfo(node.getNameAsString(), resolveType(node.getType()), node.getDefaultValue().map(Object::toString).orElse(null), getDeclarationInfo(node));
-    }
-
-    public static ReferenceSummary getReferenceSummary(TypeDeclaration<?> node) {
-        Set<String> types = new HashSet<>();
-        Set<String> methods = new HashSet<>();
-        Set<String> fields = new HashSet<>();
-
-        node.findAll(Type.class).forEach(t -> {
-            if (t.isClassOrInterfaceType() && t.asClassOrInterfaceType().isTypeParameter()) {
-                return;
-            }
-
-            String resolved = resolveType(t);
-            if (resolved != null && !resolved.isBlank()) {
-                types.add(resolved);
-            }
-        });
-
-        node.findAll(MethodCallExpr.class).forEach(mc -> safeResolution(() -> methods.add(mc.resolve().getQualifiedSignature())));
-
-        node.findAll(ObjectCreationExpr.class).forEach(oc -> safeResolution(() -> methods.add(oc.resolve().getQualifiedSignature())));
-
-        node.findAll(FieldAccessExpr.class).forEach(fa -> safeResolution(() -> fields.add(fa.resolve().getName())));
-
-        return new ReferenceSummary(
-                types.stream().sorted().toList(),
-                methods.stream().sorted().toList(),
-                fields.stream().sorted().toList()
-        );
-    }
-
-
-    public static String resolveType(Type type) {
-        try {
-            if (type.toString().equals("var") || isLambdaInferredType(type)) {
-                return "";
-            }
-            return type.resolve().describe();
-        } catch (UnsupportedOperationException | IllegalArgumentException e) {
-            return "";
-        } catch (Exception e) {
-            return type.toString();
-        }
-    }
-
-    private static boolean isLambdaInferredType(Type type) {
-        return type.getParentNode()
-                .map(parent -> parent instanceof Parameter)
-                .orElse(false) && type.toString().isBlank();
-    }
-
-    public static void safeResolution(Runnable callable){
-        try{
-            callable.run();
-        }catch(UnsupportedOperationException | IllegalStateException | IllegalArgumentException e){
-            System.err.println("Possibly Java Parser Error," + e);
-        }
     }
 
     public static ResourceSummary writeResourceIndex(Path outputRoot, List<Path> resourceRoots, List<Path> resourceFiles, ObjectMapper mapper) throws IOException {
