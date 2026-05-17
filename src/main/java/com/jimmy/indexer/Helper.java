@@ -19,13 +19,12 @@ import com.github.javaparser.ast.nodeTypes.NodeWithJavadoc;
 import com.github.javaparser.ast.type.Type;
 import com.github.javaparser.javadoc.Javadoc;
 import com.github.javaparser.symbolsolver.JavaSymbolSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.*;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -38,6 +37,8 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import static com.github.javaparser.ast.Node.SYMBOL_RESOLVER_KEY;
 
 public class Helper {
 
@@ -173,23 +174,33 @@ public class Helper {
         System.out.println("Using " + threads + " worker threads");
 
         CombinedTypeSolver sharedTypeSolver = new CombinedTypeSolver();
-        sharedTypeSolver.add(new ReflectionTypeSolver());
+        if (config.classpath() != null && !config.classpath().isBlank()) {
+            String[] entries = config.classpath().split(File.pathSeparator);
+            List<URL> urls = new ArrayList<>();
+
+            for (String entry : entries) {
+                try {
+                    urls.add(new File(entry).toURI().toURL());
+                } catch (Exception e) {
+                    System.err.println("Invalid classpath entry: " + entry);
+                }
+            }
+
+            URLClassLoader targetClassLoader = new URLClassLoader(urls.toArray(new URL[0]), null);
+
+            System.out.println("Adding " + urls.size() + " classpath entries via ClassLoaderTypeSolver");
+            sharedTypeSolver.add(new ClassLoaderTypeSolver(targetClassLoader));
+        }
         for (Path root : sourceRoots) {
             System.out.println("Adding " + root + " to JavaParserTypeSolver");
             sharedTypeSolver.add(new JavaParserTypeSolver(root));
         }
-        if (config.classpath() != null && !config.classpath().isBlank()) {
-            String[] entries = config.classpath().split(File.pathSeparator);
-            for (String entry : entries) {
-                if (!entry.endsWith(".jar")) continue;
-                System.out.println("Adding " + entry + " to JarTypeSolver");
-                try {sharedTypeSolver.add(new JarTypeSolver(entry));} catch (Exception ignored) {}
-            }
-        }
+        sharedTypeSolver.add(new ReflectionTypeSolver());
 
         JavaSymbolSolver symbolSolver = new JavaSymbolSolver(sharedTypeSolver);
-        StaticJavaParser.getParserConfiguration().setSymbolResolver(symbolSolver);
         ParserConfiguration parserConfiguration = new ParserConfiguration().setSymbolResolver(symbolSolver);
+        StaticJavaParser.setConfiguration(parserConfiguration);
+        StaticJavaParser.getParserConfiguration().setSymbolResolver(symbolSolver);
         ThreadLocal<JavaParser> parserFactory = ThreadLocal.withInitial(() -> new JavaParser(parserConfiguration));
         ObjectMapper mapper = createObjectMapper(config.prettyPrint());
         AtomicInteger completed = new AtomicInteger(0);
@@ -201,21 +212,40 @@ public class Helper {
                 JavaParser parser = parserFactory.get();
                 try {
                     parser.parse(file).getResult().ifPresentOrElse(cu -> {
-                        try {
-                            Path sourceRoot = sourceRoots.stream().filter(file::startsWith).findFirst().orElseThrow();
-                            List<IndexedType> localIndexes = new ArrayList<>();
-                            new IndexVisitor(sourceRoot, outputRoot, localIndexes).visit(cu, null);
+                        cu.setData(SYMBOL_RESOLVER_KEY, symbolSolver);
 
-                            for (IndexedType indexedType : localIndexes) {
-                                Path outputPath = indexedType.outputPath();
-                                Files.createDirectories(outputPath.getParent());
-                                mapper.writeValue(outputPath.toFile(), indexedType.index());
-                                manifestEntries.add(new IndexEntry(indexedType.index().packageName(), indexedType.index().name(), indexedType.index().qualifiedName(), indexedType.index().kind()));
-                            }
-                        } catch (Exception e) {
-                            failures.add(new ParseFailure(file.toString(), e.getMessage()));
+                        Path sourceRoot = sourceRoots.stream().filter(file::startsWith).findFirst().orElseThrow();
+                        List<IndexedType> localIndexes = new ArrayList<>();
+
+                        try {
+                            new IndexVisitor(sourceRoot, outputRoot, localIndexes).visit(cu, null);
+                        } catch (Throwable visitorError) {
+                            System.err.println("\n[Warning] Visitor encountered partial type resolution issues in " + file.getFileName() + ": " + visitorError.getMessage());
                         }
+
+                        if (!localIndexes.isEmpty()) {
+                            for (IndexedType indexedType : localIndexes) {
+                                try {
+                                    Path outputPath = indexedType.outputPath();
+                                    Files.createDirectories(outputPath.getParent());
+                                    mapper.writeValue(outputPath.toFile(), indexedType.index());
+                                    manifestEntries.add(new IndexEntry(
+                                            indexedType.index().packageName(),
+                                            indexedType.index().name(),
+                                            indexedType.index().qualifiedName(),
+                                            indexedType.index().kind()
+                                    ));
+                                } catch (Exception writeError) {
+                                    System.err.println("\n[Error] Failed to write index JSON file for " + file.getFileName() + ": " + writeError.getMessage());
+                                }
+                            }
+                        } else {
+                            System.out.println("\n[Info] Parsed " + file.getFileName() + " successfully, but no indexed types were extracted.");
+                        }
+
                     }, () -> failures.add(new ParseFailure(file.toString(), "No compilation unit produced")));
+                } catch (Exception e) {
+                    System.err.println("Failed to parse " + file + ": " + e);
                 } finally {
                     int done = completed.incrementAndGet();
                     float percent = done * 100f / sourceFiles.size();
@@ -291,9 +321,7 @@ public class Helper {
     public static void recreateDirectory(Path path) throws IOException {
         if (Files.exists(path)) {
             try (Stream<Path> walk = Files.walk(path)) {
-                walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(file -> {
-                    boolean deleted = file.delete();
-                });
+                walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
             }
         }
         Files.createDirectories(path);
@@ -402,16 +430,56 @@ public class Helper {
         Set<String> methods = new HashSet<>();
         Set<String> fields = new HashSet<>();
 
-        node.findAll(Type.class).forEach(t -> types.add(t.resolve().describe()));
-        node.findAll(MethodCallExpr.class).forEach(mc -> methods.add(mc.resolve().getQualifiedSignature()));
-        node.findAll(ObjectCreationExpr.class).forEach(oc -> methods.add(oc.resolve().getQualifiedSignature()));
-        node.findAll(FieldAccessExpr.class).forEach(fa -> fields.add(fa.resolve().getName()));
+        node.findAll(Type.class).forEach(t -> {
+            if (t.isClassOrInterfaceType() && t.asClassOrInterfaceType().isTypeParameter()) {
+                return;
+            }
 
-        return new ReferenceSummary(types.stream().sorted().toList(), methods.stream().sorted().toList(), fields.stream().sorted().toList());
+            String resolved = resolveType(t);
+            if (resolved != null && !resolved.isBlank()) {
+                types.add(resolved);
+            }
+        });
+
+        node.findAll(MethodCallExpr.class).forEach(mc -> safeResolution(() -> methods.add(mc.resolve().getQualifiedSignature())));
+
+        node.findAll(ObjectCreationExpr.class).forEach(oc -> safeResolution(() -> methods.add(oc.resolve().getQualifiedSignature())));
+
+        node.findAll(FieldAccessExpr.class).forEach(fa -> safeResolution(() -> fields.add(fa.resolve().getName())));
+
+        return new ReferenceSummary(
+                types.stream().sorted().toList(),
+                methods.stream().sorted().toList(),
+                fields.stream().sorted().toList()
+        );
     }
 
+
     public static String resolveType(Type type) {
-        return type.resolve().describe();
+        try {
+            if (type.toString().equals("var") || isLambdaInferredType(type)) {
+                return "";
+            }
+            return type.resolve().describe();
+        } catch (UnsupportedOperationException | IllegalArgumentException e) {
+            return "";
+        } catch (Exception e) {
+            return type.toString();
+        }
+    }
+
+    private static boolean isLambdaInferredType(Type type) {
+        return type.getParentNode()
+                .map(parent -> parent instanceof Parameter)
+                .orElse(false) && type.toString().isBlank();
+    }
+
+    public static void safeResolution(Runnable callable){
+        try{
+            callable.run();
+        }catch(UnsupportedOperationException | IllegalStateException | IllegalArgumentException e){
+            System.err.println("Possibly Java Parser Error," + e);
+        }
     }
 
     public static ResourceSummary writeResourceIndex(Path outputRoot, List<Path> resourceRoots, List<Path> resourceFiles, ObjectMapper mapper) throws IOException {

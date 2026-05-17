@@ -16,23 +16,44 @@ version = "1.0-SNAPSHOT"
 repositories {
     mavenCentral()
     maven("https://maven.fabricmc.net/")
+    maven("https://repo.spongepowered.org/maven/")
+    maven("https://repo.carm.cc/repository/maven-public/")
+    maven("https://libraries.minecraft.net/")
+    maven("https://maven.artifacts.atlassian.com/")
     maven {
         url = uri("${projectDir}/libs")
     }
+}
+
+val indexerEnv by configurations.creating {
+    description = "Libraries needed ONLY for resolving symbols during indexing, not for compiling the indexer itself."
 }
 
 dependencies {
     implementation("com.github.javaparser:javaparser-symbol-solver-core:3.28.0")
     implementation("tools.jackson.core:jackson-databind:3.1.3")
     implementation("com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.21.3")
-    implementation("net.fabricmc.fabric-api:fabric-api:0.146.1+26.1.2")
-    implementation("com.mojang:minecraft:26.1.2")
     implementation("org.vineflower:vineflower:1.12.0")
+
+    indexerEnv("net.fabricmc.fabric-api:fabric-api:0.146.1+26.1.2")
+    indexerEnv("net.fabricmc:fabric-loader:0.18.4")
+    indexerEnv("com.mojang:minecraft:26.1.2")
+    indexerEnv("org.spongepowered:mixin:0.8.7")
+    indexerEnv("org.jetbrains:annotations:26.0.2")
+
+    indexerEnv("com.mojang:datafixerupper:8.0.16")
+    indexerEnv("com.mojang:brigadier:1.0.18")
+    indexerEnv("com.mojang:authlib:3.13.56")
+    indexerEnv("com.mojang:jtracy:1.0.29")
+    indexerEnv("org.joml:joml:1.10.8")
+    indexerEnv("io.github.llamalad7:mixinextras-fabric:0.5.4")
+    indexerEnv("io.netty:netty-all:4.2.13.Final")
+    indexerEnv("org.objectweb.asm:org.objectweb.asm:3.3.1.v201105211655")
 }
 
 java {
     toolchain {
-        languageVersion.set(JavaLanguageVersion.of(21))
+        languageVersion.set(JavaLanguageVersion.of(25))
     }
 }
 
@@ -193,7 +214,7 @@ tasks.register("prepareIndexerDependencySources") {
 
         var prepared = 0
 
-        logger.lifecycle("Preparing ${modules.size} source artifacts for ${requested.joinToString(){it.notation}}...")
+        logger.lifecycle("Preparing ${modules.size} source artifacts for ${requested.joinToString{it.notation}}...")
         modules.forEach { module ->
             var sourceJar = resolveDetachedArtifact(module, "sources")
             var usingFallback = false
@@ -251,12 +272,20 @@ tasks.register<JavaExec>("indexDependency") {
     mainClass.set("com.jimmy.indexer.Main")
 
     doFirst {
+        val gavList = indexerDependency.get().split(";")
+        val dependencyObjects = gavList.map { dependencies.create(it.trim()) }.toTypedArray()
+        val targetDeps = configurations.detachedConfiguration(*dependencyObjects).resolve()
+        val environmentDeps = indexerEnv.resolve()
+        val combinedClasspath = (targetDeps + environmentDeps)
+            .distinctBy { it.absolutePath }
+            .joinToString(File.pathSeparator) { it.absolutePath }
+
         args = listOf(
             "--prepared-dependency", preparedDependencySources.get().absolutePath,
             "--dependency", indexerDependency.get(),
             "--output", indexerOutput.get(),
             "--pretty", indexerPrettyPrint.get().toString(),
-            "--classpath", classpath.asPath
+            "--classpath", combinedClasspath
         )
     }
 }
