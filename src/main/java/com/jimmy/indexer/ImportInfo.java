@@ -1,6 +1,6 @@
 package com.jimmy.indexer;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.gson.annotations.SerializedName;
 
-public record ImportInfo(String name, @JsonProperty("static") boolean isStatic, @JsonProperty("asterisk") boolean isAsterisk) {
+public record ImportInfo(String name, @SerializedName("static") boolean isStatic, @SerializedName("asterisk") boolean isAsterisk) {
 }

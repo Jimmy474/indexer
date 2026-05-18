@@ -1,13 +1,14 @@
 package com.jimmy.indexer;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import spoon.Launcher;
 import spoon.reflect.CtModel;
 import spoon.reflect.declaration.CtType;
+import spoon.reflect.declaration.CtTypeParameter;
+import spoon.reflect.visitor.filter.TypeFilter;
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -22,17 +23,6 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 public class Helper {
-
-    public static ObjectMapper createObjectMapper(boolean prettyPrint) {
-        ObjectMapper mapper = new ObjectMapper();
-        mapper.registerModule(new JavaTimeModule());
-        mapper.setDefaultPropertyInclusion(JsonInclude.Include.NON_NULL);
-        if (prettyPrint) {
-            mapper.enable(SerializationFeature.INDENT_OUTPUT);
-        }
-        return mapper;
-    }
-
     public static IndexerConfig parseIndexerConfig(String[] args) {
         String source = null;
         String dependency = null;
@@ -157,32 +147,37 @@ public class Helper {
         System.out.println("Building Spoon AST Model (Lenient Mode)...");
         launcher.buildModel();
         CtModel model = launcher.getModel();
-        List<CtType<?>> allTypes = new ArrayList<>(model.getAllTypes());
+        var allTypes = model.getElements(new TypeFilter<>(CtType.class))
+                .stream()
+                .filter(type -> !(type instanceof CtTypeParameter))
+                .filter(type -> !type.isAnonymous())
+                .toList();
+
         System.out.println("Model built successfully. Found " + allTypes.size() + " types. Generating JSON...");
 
-        ObjectMapper mapper = createObjectMapper(config.prettyPrint());
+        Gson gson = createGson(config.prettyPrint());
         ConcurrentLinkedQueue<ParseFailure> failures = new ConcurrentLinkedQueue<>();
         ConcurrentLinkedQueue<IndexEntry> manifestEntries = new ConcurrentLinkedQueue<>();
         AtomicInteger totalCompleted = new AtomicInteger(0);
 
         allTypes.parallelStream().forEach(type -> {
-            if (type.getQualifiedName().startsWith("org.spongepowered.include")) {
-                return;
-            }
-
             try {
                 SpoonTypeIndexer indexer = new SpoonTypeIndexer();
                 TypeIndex index = indexer.createIndex(type);
 
-                Path outputPath = outputRoot.resolve(index.packageName().replace('.', File.separatorChar)).resolve(index.name() + ".json");
+                String relativePath = index.qualifiedName().replace('.', File.separatorChar) + ".json";
+                Path outputPath = outputRoot.resolve(relativePath);
                 Files.createDirectories(outputPath.getParent());
-                mapper.writeValue(outputPath.toFile(), index);
+                try(BufferedWriter writer = Files.newBufferedWriter(outputPath)) {
+                    gson.toJson(index,writer);
+                }
 
                 manifestEntries.add(new IndexEntry(index.packageName(), index.name(), index.qualifiedName(), index.kind()));
 
                 int current = totalCompleted.incrementAndGet();
+                float progress = 100f * current / allTypes.size();
                 synchronized (System.out) {
-                    System.out.printf("\rProgress: %d files processed...", current);
+                    System.out.printf("\rProgress: %.2f%%(%d/%d) files processed...", progress, current, allTypes.size());
                 }
             } catch (Exception e) {
                 failures.add(new ParseFailure(type.getQualifiedName(), e.getMessage()));
@@ -191,17 +186,21 @@ public class Helper {
         System.out.println();
 
         if (!failures.isEmpty()) {
-            mapper.writeValue(outputRoot.resolve("_failures.json").toFile(), failures);
+            try(BufferedWriter writer = Files.newBufferedWriter(outputRoot.resolve("_failures.json"))){
+                gson.toJson(failures, writer);
+            }
         }
 
-        ResourceSummary resourceSummary = writeResourceIndex(outputRoot, resourceRoots, resourceFiles, mapper);
+        ResourceSummary resourceSummary = writeResourceIndex(outputRoot, resourceRoots, resourceFiles, gson);
         List<IndexEntry> entries = manifestEntries.stream().sorted(Comparator.comparing(IndexEntry::qualifiedName)).toList();
         long packageCount = entries.stream().map(IndexEntry::packageName).distinct().count();
         Duration duration = Duration.between(started, Instant.now());
 
         IndexManifest manifest = new IndexManifest(Instant.now().toString(), config.source() != null ? "source" : "dependency", config.dependency(), duration.toMillis(), entries.size(), failures.size(), (int) packageCount, entries.size(), resourceSummary, entries);
 
-        mapper.writeValue(outputRoot.resolve("manifest.json").toFile(), manifest);
+        try(BufferedWriter writer = Files.newBufferedWriter(outputRoot.resolve("manifest.json"))){
+            gson.toJson(manifest, writer);
+        }
 
         System.out.println("\nDONE in " + readableTime(duration));
         System.out.println("Output: " + outputRoot);
@@ -211,33 +210,12 @@ public class Helper {
         }
     }
 
-    public static List<Path> findSourceRoots(Path rootFolder) throws IOException {
-        if (!Files.exists(rootFolder)) {
-            throw new RuntimeException("Root folder does not exist: " + rootFolder);
-        }
+    private static Gson createGson(boolean pretty) {
+        GsonBuilder builder = new GsonBuilder();
+        if (pretty) builder.setPrettyPrinting();
+        builder.serializeNulls().disableHtmlEscaping();
 
-        Set<Path> roots = new HashSet<>();
-        try (Stream<Path> walk = Files.walk(rootFolder)) {
-            List<Path> javaFiles = walk.filter(p -> p.toString().endsWith(".java") && !Files.isDirectory(p)).toList();
-            for (Path javaFile : javaFiles) {
-                List<String> lines = Files.readAllLines(javaFile);
-                Optional<String> packageLine = lines.stream().filter(l -> l.trim().startsWith("package ")).findFirst();
-                if (packageLine.isEmpty()) {
-                    roots.add(javaFile.getParent());
-                } else {
-                    String packageName = packageLine.get().replace("package", "").replace(";", "").trim();
-                    int depth = packageName.isEmpty() ? 0 : packageName.split("\\.").length;
-                    Path current = javaFile.getParent();
-                    for (int i = 0; i < depth; i++) {
-                        if (current != null && !current.equals(rootFolder)) {
-                            current = current.getParent();
-                        }
-                    }
-                    roots.add(current != null ? current.normalize() : javaFile.getParent());
-                }
-            }
-        }
-        return roots.stream().sorted().toList();
+        return builder.create();
     }
 
     public static List<Path> findResourceRoots(Path rootFolder) throws IOException {
@@ -255,17 +233,14 @@ public class Helper {
     public static void recreateDirectory(Path path) throws IOException {
         if (Files.exists(path)) {
             try (Stream<Path> walk = Files.walk(path)) {
+                //noinspection ResultOfMethodCallIgnored
                 walk.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
             }
         }
         Files.createDirectories(path);
     }
 
-    public static Path toOutputPath(String qualifiedName) {
-        return Paths.get(qualifiedName.replace('.', File.separatorChar) + ".json");
-    }
-
-    public static ResourceSummary writeResourceIndex(Path outputRoot, List<Path> resourceRoots, List<Path> resourceFiles, ObjectMapper mapper) throws IOException {
+    public static ResourceSummary writeResourceIndex(Path outputRoot, List<Path> resourceRoots, List<Path> resourceFiles, Gson gson) throws IOException {
         Path resourceOutputRoot = outputRoot.resolve("_resources");
 
         List<ResourceEntry> entries = new ArrayList<>();
@@ -279,7 +254,9 @@ public class Helper {
 
             Path outputPath = resourceOutputRoot.resolve(module).resolve(sourceSet).resolve(relative + ".json");
             Files.createDirectories(outputPath.getParent());
-            mapper.writeValue(outputPath.toFile(), entry);
+            try(BufferedWriter writer = Files.newBufferedWriter(outputPath)) {
+                gson.toJson(entry, writer);
+            }
             entries.add(entry);
         }
         return new ResourceSummary(resourceRoots.stream().map(Path::toString).toList(), entries);
@@ -310,4 +287,5 @@ public class Helper {
 
         return sb.isEmpty() ? "0ms" : sb.toString().trim();
     }
+
 }

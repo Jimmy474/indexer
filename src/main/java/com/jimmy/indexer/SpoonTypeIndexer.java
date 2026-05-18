@@ -1,6 +1,5 @@
 package com.jimmy.indexer;
 
-import spoon.reflect.code.CtExpression;
 import spoon.reflect.code.CtTypeAccess;
 import spoon.reflect.cu.SourcePosition;
 import spoon.reflect.declaration.*;
@@ -19,7 +18,7 @@ public class SpoonTypeIndexer {
     public TypeIndex createIndex(CtType<?> type) {
         String packageName = type.getPackage() != null ? type.getPackage().getQualifiedName() : "";
         String simpleName = type.getSimpleName();
-        String fqn = type.getQualifiedName();
+        String fqn = getFullGenericType(type.getReference());
         Kind kind = extractKind(type);
 
         SourceInfo sourceInfo = extractSourceInfo(type);
@@ -27,8 +26,8 @@ public class SpoonTypeIndexer {
         NestingInfo nestingInfo = extractNestingInfo(type);
         DeclarationInfo declarationInfo = extractDeclarationInfo(type);
 
-        String superclass = (type instanceof CtClass<?> ctClass && ctClass.getSuperclass() != null) ? ctClass.getSuperclass().getQualifiedName() : null;
-        List<String> interfaces = type.getSuperInterfaces().stream().map(CtTypeReference::getQualifiedName).toList();
+        String superclass = (type instanceof CtClass<?> ctClass && ctClass.getSuperclass() != null) ? getFullGenericType(ctClass.getSuperclass()) : null;
+        List<String> interfaces = type.getSuperInterfaces().stream().map(t -> getFullGenericType(t.getDeclaringType())).toList();
         HierarchyInfo hierarchyInfo = new HierarchyInfo(superclass, interfaces);
 
         List<TypeParameterInfo> typeParameterInfos = extractTypeParameters(type);
@@ -59,7 +58,7 @@ public class SpoonTypeIndexer {
                 recordComponents,
                 enumConstantInfos,
                 fields,
-                false,
+                hasInitializers(type),
                 constructors,
                 methods,
                 annotationMembers,
@@ -68,9 +67,13 @@ public class SpoonTypeIndexer {
         );
     }
 
+    private boolean hasInitializers(CtType<?> type){
+        return type instanceof CtClass<?> ctClass && ctClass.getAnonymousExecutables().stream().anyMatch(CtAnonymousExecutable::isStatic);
+    }
+
     private List<String> extractNestedTypes(CtType<?> type) {
         return type.getNestedTypes().stream()
-                .map(CtTypeInformation::getQualifiedName)
+                .map(t -> getFullGenericType(t.getReference()))
                 .toList();
     }
 
@@ -81,7 +84,7 @@ public class SpoonTypeIndexer {
 
         return annotationType.getAnnotationMethods().stream().map(method -> {
             String name = method.getSimpleName();
-            String returnType = method.getType().getQualifiedName();
+            String returnType = getFullGenericType(method.getType());
 
             String defaultValue = method.getDefaultExpression() != null
                     ? method.getDefaultExpression().toString()
@@ -120,7 +123,7 @@ public class SpoonTypeIndexer {
         }
 
         return record.getRecordComponents().stream().map(comp ->
-                new ParameterInfo(comp.getSimpleName(), comp.getType().getQualifiedName())
+                new ParameterInfo(comp.getSimpleName(), getFullGenericType(comp.getType()))
         ).toList();
     }
 
@@ -156,14 +159,14 @@ public class SpoonTypeIndexer {
     private List<TypeParameterInfo> extractTypeParameters(CtType<?> type) {
         return type.getFormalCtTypeParameters().stream().map(param -> {
             String name = param.getSimpleName();
-            String bound = param.getSuperclass() != null ? param.getSuperclass().getQualifiedName() : "";
+            String bound = param.getSuperclass() != null ? getFullGenericType(param.getSuperclass()) : "";
             return new TypeParameterInfo(name, bound);
         }).toList();
     }
 
     private NestingInfo extractNestingInfo(CtType<?> type) {
         return new NestingInfo(
-                (!type.isTopLevel() && type.getDeclaringType() != null && type.getDeclaringType() != type) ? type.getDeclaringType().getQualifiedName() : null,
+                (!type.isTopLevel() && type.getDeclaringType() != null && type.getDeclaringType() != type) ? getFullGenericType(type.getReference()) : null,
                 !type.isTopLevel(),
                 type.isLocalType(),
                 type.isAnonymous()
@@ -181,7 +184,7 @@ public class SpoonTypeIndexer {
     private List<FieldInfo> extractFields(CtType<?> type) {
         return type.getFields().stream().map(field -> new FieldInfo(
                 field.getSimpleName(),
-                field.getType().getQualifiedName(),
+                getFullGenericType(field.getType()),
                 new DeclarationInfo(
                         field.getDocComment(),
                         new DeclarationFlags(field.isPublic(), field.isPrivate(), field.isProtected(), field.isStatic(), field.isFinal(), field.isAbstract(), false, false, false),
@@ -193,7 +196,7 @@ public class SpoonTypeIndexer {
     private List<MethodInfo> extractMethods(CtType<?> type) {
         return type.getMethods().stream().map(method -> new MethodInfo(
                 method.getSimpleName(),
-                method.getType().getQualifiedName(),
+                getFullGenericType(method.getType()),
                 method.getParameters().stream().map(this::extractParameter).toList(),
                 new DeclarationInfo(
                         method.getDocComment(),
@@ -244,7 +247,7 @@ public class SpoonTypeIndexer {
     }
 
     private ParameterInfo extractParameter(CtParameter<?> parameter) {
-        return new ParameterInfo(parameter.getSimpleName(), parameter.getType().getQualifiedName());
+        return new ParameterInfo(parameter.getSimpleName(), getFullGenericType(parameter.getType()));
     }
 
     private List<ImportInfo> extractImports(CtType<?> type) {
@@ -312,6 +315,29 @@ public class SpoonTypeIndexer {
         return new ImportInfo(name, isStatic, isAsterisk);
     }
 
+    private String getSafeFqn(CtTypeReference<?> ref) {
+        if (ref.getDeclaringType() != null) {
+            return getSafeFqn(ref.getDeclaringType()) + "." + ref.getSimpleName();
+        }
+        if (ref.getPackage() != null && !ref.getPackage().isUnnamedPackage()) {
+            return ref.getPackage().getQualifiedName() + "." + ref.getSimpleName();
+        }
+        return ref.getSimpleName();
+    }
+
+    private String getFullGenericType(CtTypeReference<?> ref) {
+        if (ref == null) return "unknown";
+
+        String base = getSafeFqn(ref);
+
+        if (!ref.getActualTypeArguments().isEmpty()) {
+            String generics = ref.getActualTypeArguments().stream().map(this::getFullGenericType).collect(Collectors.joining(", ", "<", ">"));
+            return base + generics;
+        }
+
+        return base;
+    }
+
     private ReferenceSummary scanForReferences(CtType<?> type) {
         List<String> typesFqn = new ArrayList<>();
         List<String> methodCallsFqn = new ArrayList<>();
@@ -326,7 +352,7 @@ public class SpoonTypeIndexer {
 
                 CtExecutableReference<T> executable = invocation.getExecutable();
                 if (executable != null && executable.getDeclaringType() != null) {
-                    String fqn = executable.getDeclaringType().getQualifiedName() + "#" + executable.getSimpleName();
+                    String fqn = getFullGenericType(executable.getType()) + "." + executable.getSimpleName();
                     methodCallsFqn.add(fqn);
                 }
             }
@@ -337,7 +363,7 @@ public class SpoonTypeIndexer {
 
                 CtFieldReference<T> fieldRef = fieldAccess.getReference();
                 if (fieldRef != null && fieldRef.getDeclaringType() != null) {
-                    String fqn = fieldRef.getDeclaringType().getQualifiedName() + "#" + fieldRef.getSimpleName();
+                    String fqn = getFullGenericType(fieldRef.getType()) + "." + fieldRef.getSimpleName();
                     fieldAccessesFqn.add(fqn);
                 }
             }
@@ -348,7 +374,7 @@ public class SpoonTypeIndexer {
 
                 CtTypeReference<T> type = typeAccess.getAccessedType();
                 if (type != null) {
-                    typesFqn.add(type.getQualifiedName());
+                    typesFqn.add(getFullGenericType(type));
                 }
             }
         });
