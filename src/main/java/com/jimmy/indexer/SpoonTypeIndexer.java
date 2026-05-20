@@ -166,7 +166,7 @@ public class SpoonTypeIndexer {
 
     private NestingInfo extractNestingInfo(CtType<?> type) {
         return new NestingInfo(
-                (!type.isTopLevel() && type.getDeclaringType() != null && type.getDeclaringType() != type) ? getFullGenericType(type.getReference()) : null,
+                (!type.isTopLevel() && type.getDeclaringType() != null && type.getDeclaringType() != type) ? getFullGenericType(type.getDeclaringType().getReference()) : null,
                 !type.isTopLevel(),
                 type.isLocalType(),
                 type.isAnonymous()
